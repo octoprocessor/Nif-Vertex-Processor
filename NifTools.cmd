@@ -30,7 +30,7 @@ echo.
 echo   Nif Vertex Processor
 echo   -------------------
 echo.
-echo   1  Shape studio              (nif_studio.py)
+echo   1  Nif Processor              (nif_studio.py)
 echo   2  Vertex alpha mask         (nif_vertex_gui.py)
 echo   3  Weld + reproject UV       (nif_weld_uv_gui.py)
 echo.

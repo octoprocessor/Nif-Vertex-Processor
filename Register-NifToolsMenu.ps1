@@ -9,7 +9,7 @@
 # Verbs:
 #   Vertex alpha mask...   nif_vertex_gui.py      (paint an edge mask on one .nif)
 #   Weld + reproject UV... nif_weld_uv_gui.py     (weld coincident vertices, rebuild the UV map)
-#   Shape studio...        nif_studio.py          (merge a copy, reUV, paint in steps, preview)
+#   Nif Processor...       nif_studio.py          (merge a copy, reUV, convert NiTriShape, paint, collision)
 #
 # Why a new file: the earlier installer was not on disk any more, while the two verbs it had created still are in
 # HKCU. This rebuilds all three in one place and can report what is installed (`-Status`).
@@ -32,7 +32,7 @@ $NifShell = "$Base\SystemFileAssociations\.nif\shell"
 $Verbs = @(
     @{ Key = "0ctoVertexAlphaMask"; ProgId = "0cto.NifAlphaMask";   Label = "Vertex alpha mask..."; Script = "nif_vertex_gui.py" },
     @{ Key = "0ctoWeldUv";          ProgId = "0cto.NifWeldUv";      Label = "Weld + reproject UV..."; Script = "nif_weld_uv_gui.py" },
-    @{ Key = "0ctoShapeStudio";     ProgId = "0cto.NifShapeStudio"; Label = "Shape studio..."; Script = "nif_studio.py" }
+    @{ Key = "0ctoShapeStudio";     ProgId = "0cto.NifShapeStudio"; Label = "Nif Processor..."; Script = "nif_studio.py" }
 )
 
 function Get-Pythonw {

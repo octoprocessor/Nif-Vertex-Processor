@@ -1,19 +1,24 @@
 #!/usr/bin/env python
-"""nif_studio.py -- one window for the shape-level work: merge a copy, reUV, and paint vertex alpha in steps.
+r"""nif_studio.py -- the Nif Processor: one window for the shape-level work: merge a copy, reUV, convert, and paint
+vertex alpha in steps.
 
 READS : one .nif, once. Everything after that is done **in memory** on a `nif_vertex.Nif` object, so stepping back and
         forth costs nothing and no temporary file is needed; the file is only written by Save.
 WRITES: `<stem>_edit.nif` beside the source (or under --out) on Save, then opens it in NifSkope. Sources are never
         modified. Errors land in `_recon\\nif_studio.log`.
 
-Three tabs, as asked:
+Four tabs:
 
   Shapes     the table. Double-click a row to give that shape its own operation. Select all / none. Every heading has a
-             hover tooltip. The `op` column shows what that row will do.
+             hover tooltip. The `op` column shows what that row will do. Legacy `NiTriShape` rows are listed too
+             (`type` column) and *Convert NiTriShape -> BSTriShape* rewrites them in place (tools\\nif_convert.py).
   Operations one dropdown for the operation, its parameters beside it, and two buttons: *Apply to selection* (now) and
              *Apply staged ops* (everything the rows are set to, in one click).
+  Collision  every Havok material in the mesh (that is the footstep sound / impact FX), with a picker to set them
+             all, Landscape Fixer's Dirt/Grass -> Snow rule, and *Copy collision from .nif...* to transplant a real
+             collision graph from another mesh (tools\\nif_collision.py).
   Preview    a software render of the selected shapes, redrawn on every edit, plus *Open in NifSkope* for the real
-             renderer.
+             renderer. While the brush is on, the vertices are drawn as dots so you can see where a click will land.
 
 Being straight about the preview: NifSkope has no command-line render, and driving its render window would mean
 UI-Automation screenshots of another process. What is here is a small painter's-algorithm renderer that shades each
@@ -55,6 +60,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import nif_vertex as nv                                                    # noqa: E402
 import nif_shape_ops as sop                                                # noqa: E402
+import nif_convert as nconv                                                # noqa: E402
+import nif_collision as ncol                                               # noqa: E402
 import nif_weld_uv as wu                                                   # noqa: E402
 import vertex_alpha_mask as vam                                            # noqa: E402
 
@@ -93,10 +100,11 @@ OPS = [
     ("blend gradient", "gradient"),
     ("all white", "white"),
     ("reset", "reset"),
+    ("to BSTriShape (NiTriShape only)", "to_bstri"),
     ("keep (stage only)", "keep"),
 ]
 OP_ALPHA = ("invert", "edges", "buffer", "gradient", "white", "reset")
-OP_IMMEDIATE = ("merge_weld", "merge_plain", "reuv")
+OP_IMMEDIATE = ("merge_weld", "merge_plain", "reuv", "to_bstri")
 
 # Color/alpha arithmetic. Values are entered on the 0-255 byte scale, the same numbers NifSkope shows; every result is
 # clamped to 0-255 (= 0.0-1.0 normalized). `mul` takes the value as a factor times 255, so 255 is identity and 128 is
@@ -117,6 +125,9 @@ def math_code(table, label, default):
 HEADINGS = {
     "shape": "The trishape's name, as NifSkope lists it. Plans key on this name, because block indices do not survive a "
              "re-export or a merge while names do.",
+    "type": "BSTri = Skyrim SE BSTriShape (vertex buffer in the shape). NiTri = legacy NiTriShape (geometry in a "
+            "separate NiTriShapeData block); the vertex tools paint it in place when it has colours, and *Convert "
+            "NiTriShape -> BSTriShape* rewrites it as a BSTriShape.",
     "op": "What this row will do when you press *Apply staged ops*, or *nothing staged* when it will be left alone. "
           "Double-click the row to set it.",
     "v": "Vertices in the shape.",
@@ -261,7 +272,7 @@ class App(object):
         self.status = None
 
         self.root = tkinter.Tk()
-        self.root.title("0cto shape studio - %s" % os.path.basename(self.path))
+        self.root.title("0cto Nif Processor - %s" % os.path.basename(self.path))
         self.root.configure(bg=BG)
         self.root.geometry("1280x720")
         self.root.minsize(1080, 600)
@@ -297,13 +308,16 @@ class App(object):
         self.nb.pack(fill="both", expand=True, padx=8, pady=(6, 0))
         self.tab_shapes = tkinter.Frame(self.nb, bg=BG)
         self.tab_ops = tkinter.Frame(self.nb, bg=BG)
+        self.tab_coll = tkinter.Frame(self.nb, bg=BG)
         self.tab_view = tkinter.Frame(self.nb, bg=BG)
         self.nb.add(self.tab_shapes, text="Shapes")
         self.nb.add(self.tab_ops, text="Operations")
+        self.nb.add(self.tab_coll, text="Collision")
         self.nb.add(self.tab_view, text="Preview")
 
         self._build_shapes()
         self._build_ops()
+        self._build_collision()
         self._build_view()
 
         self.status = tkinter.Label(self.root, text="", bg=PANEL, fg=FG, justify="left", anchor="w", wraplength=1240)
@@ -320,15 +334,16 @@ class App(object):
                           ("Select none", self.select_none),
                           ("Merge copy of selection...", lambda: self.do_merge(True)),
                           ("Merge copy, no weld...", lambda: self.do_merge(False)),
+                          ("Convert NiTriShape -> BSTriShape", self.do_convert_to_bstri),
                           ("Rename shape...", self.do_rename),
                           ("Rename texture path...", self.do_rename_texture)):
             tkinter.Button(top, text=text, command=cmd, bg=PANEL, fg=FG,
                            activebackground=ACCENT).pack(side="left", padx=(0, 6))
         mid = tkinter.Frame(self.tab_shapes, bg=BG)
         mid.pack(fill="both", expand=True)
-        cols = ("shape", "op", "v", "t", "ring", "col", "prop", "blk", "tex")
-        widths = {"shape": 160, "op": 96, "v": 38, "t": 38, "ring": 52, "col": 32, "prop": 54, "blk": 34,
-                  "tex": 210}
+        cols = ("shape", "type", "op", "v", "t", "ring", "col", "prop", "blk", "tex")
+        widths = {"shape": 160, "type": 44, "op": 96, "v": 38, "t": 38, "ring": 52, "col": 32, "prop": 54,
+                  "blk": 34, "tex": 210}
         self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended", height=14)
         for c in cols:
             self.tree.heading(c, text=c)
@@ -382,7 +397,7 @@ class App(object):
         row = tkinter.Frame(dlg, bg=BG)
         row.pack(fill="x", padx=12, pady=(8, 0))
         ttk.Combobox(row, textvariable=var, state="readonly", width=26,
-                     values=[k for k, _v in OPS]).pack(side="left")
+                     values=[k for k, v in OPS if v not in OP_IMMEDIATE]).pack(side="left")
         tkinter.Label(row, text="rings", bg=BG, fg=MUTED).pack(side="left", padx=(10, 3))
         tkinter.Spinbox(row, from_=0, to=64, width=4, textvariable=rings, bg=PANEL, fg=FG,
                         insertbackground=FG).pack(side="left")
@@ -422,9 +437,11 @@ class App(object):
         self.ring_cache.clear()
         self.mesh_cache.clear()
         for sh in self.shapes:
+            short_type = "NiTri" if sh.type == "NiTriShape" else "BSTri"
             if not sh.ok:
                 self.tree.insert("", "end", iid=str(sh.index),
-                                 values=(sh.name, "-", sh.vert, sh.tri, "-", "-", "-", sh.index, sh.reason))
+                                 values=(sh.name, short_type, "-", sh.vert, sh.tri, "-", "-", "-", sh.index,
+                                         sh.reason))
                 continue
             ap = nv.read_alpha_property(self.nif, sh)
             prop = "none" if ap is None else ("?" if "error" in ap else "0x%04X" % ap["flags"])
@@ -432,11 +449,12 @@ class App(object):
             staged = self.staged.get(sh.index, {}).get("op", "")
             label = dict((v, k) for k, v in OPS).get(staged, "nothing staged")
             self.tree.insert("", "end", iid=str(sh.index), values=(
-                sh.name, label, sh.vert, sh.tri, self._ring(sh), "yes" if sh.has_colors else "NO", prop, sh.index,
-                (tex[0] if tex else "-").replace("textures\\", "")))
+                sh.name, short_type, label, sh.vert, sh.tri, self._ring(sh), "yes" if sh.has_colors else "NO",
+                prop, sh.index, (tex[0] if tex else "-").replace("textures\\", "")))
         still = [i for i in keep if i in set(self.tree.get_children())]
         if still:
             self.tree.selection_set(still)
+        self._refresh_collision()
 
     def _ring(self, sh):
         if sh.index not in self.ring_cache:
@@ -494,6 +512,100 @@ class App(object):
                                          wraplength=1100)
         self.staged_label.pack(fill="x", padx=10, pady=(10, 0))
         self._op_changed()
+
+    # -- collision tab --------------------------------------------------------------------------
+    def _build_collision(self):
+        """Havok collision materials (the footstep sound) and a collision transplant from another mesh."""
+        box = tkinter.LabelFrame(self.tab_coll, text=" collision material (footstep sound) ", bg=BG, fg=FG, bd=1,
+                                 relief="groove")
+        box.pack(fill="x", padx=10, pady=10)
+        self.coll_info = tkinter.Label(self.tab_coll, text="", bg=BG, fg=FG, justify="left", anchor="w",
+                                       wraplength=1150)
+        self.coll_info.pack(fill="x", padx=12, pady=(6, 0))
+
+        tkinter.Label(box, text="material", bg=BG, fg=MUTED).grid(row=0, column=0, padx=(10, 4), pady=(6, 0),
+                                                                  sticky="w")
+        self.coll_mat = tkinter.StringVar(value="Snow")
+        ttk.Combobox(box, textvariable=self.coll_mat, width=22,
+                     values=ncol.QUICK_MATERIALS).grid(row=1, column=0, padx=(10, 4), pady=(0, 8), sticky="w")
+        tkinter.Button(box, text="Set every collision material", command=self.do_set_collision_material,
+                       bg=ACCENT, fg="#101010", activebackground="#7ab8ff").grid(row=1, column=1, padx=(6, 4),
+                                                                                 pady=(0, 8))
+        tkinter.Button(box, text="Dirt/Grass -> Snow  (dirtcliff-safe)", command=self.do_snow_remap,
+                       bg=PANEL, fg=FG, activebackground=ACCENT).grid(row=1, column=2, padx=(6, 4), pady=(0, 8))
+        tkinter.Button(box, text="Copy collision from .nif...", command=self.do_copy_collision,
+                       bg=PANEL, fg=FG, activebackground=ACCENT).grid(row=1, column=3, padx=(6, 10), pady=(0, 8))
+
+        hint = ("A collision chunk's Havok material is what decides the footstep sound and impact FX. Landscape "
+                "Fixer's snow rule is Dirt and Grass -> Snow (it leaves the Dirt of a DirtCliffs mesh alone, because "
+                "there the Dirt chunk is the exposed cliff face).\n"
+                "Copy collision from .nif: takes the collision graph (bhkCollisionObject -> bhkRigidBody -> ...) of "
+                "the other file's root node, appends it here and points this root node at it. Generating a Havok "
+                "mesh from geometry needs a MOPP compiler this tool does not have, so it copies a real one instead.")
+        tkinter.Label(self.tab_coll, text=hint, bg=BG, fg=MUTED, justify="left", anchor="w",
+                      wraplength=1150).pack(fill="x", padx=12, pady=(8, 0))
+        self._refresh_collision()
+
+    def _refresh_collision(self):
+        if not hasattr(self, "coll_info"):
+            return
+        try:
+            s = ncol.summary(self.nif)
+        except Exception as exc:                               # a scan must never take the window down
+            self.coll_info.configure(text="collision scan failed: %s" % exc)
+            return
+        mats = ", ".join("%s x%d" % (k, v) for k, v in sorted(s["materials"].items())) or "(no collision materials)"
+        self.coll_info.configure(text="collision blocks: %s\nmaterials: %s" % (
+            ", ".join(s["collision_blocks"]) or "(none)", mats))
+
+    def do_set_collision_material(self):
+        try:
+            crc = ncol.by_name(self.coll_mat.get())
+        except KeyError as exc:
+            self.status.configure(text=str(exc))
+            return
+        self._snapshot()
+        changed = ncol.set_all(self.nif, crc)
+        self.record("collision material -> %s" % ncol.material_name(crc), [])
+        self._refresh_collision()
+        self.status.configure(text="set %d collision material(s) to %s" % (len(changed), ncol.material_name(crc)))
+
+    def do_snow_remap(self):
+        self._snapshot()
+        changed = ncol.remap(self.nif, {ncol.by_name("Dirt"): ncol.by_name("Snow"),
+                                        ncol.by_name("Grass"): ncol.by_name("Snow")}, source_path=self.path)
+        self.record("collision snow remap", [])
+        self._refresh_collision()
+        self.status.configure(text="snow remap: %d collision material(s) changed%s" % (
+            len(changed), "" if changed else " (nothing matched Dirt or Grass)"))
+
+    def do_copy_collision(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Collision donor .nif",
+                                          initialdir=self.last_dir or os.path.dirname(self.path),
+                                          filetypes=[("NIF mesh", "*.nif"), ("All files", "*.*")])
+        if not path:
+            self.status.configure(text="no donor chosen - nothing copied")
+            return
+        try:
+            with open(path, "rb") as fh:
+                donor = nv.Nif(fh.read())
+        except Exception as exc:
+            self.status.configure(text="could not read %s: %s" % (os.path.basename(path), exc))
+            return
+        self._snapshot()
+        try:
+            rep = ncol.copy_from(self.nif, donor)
+        except nv.NifError as exc:
+            self.undo.pop()
+            self.status.configure(text="collision copy refused: %s" % exc)
+            log("collision copy refused: %s" % exc)
+            return
+        self.record("collision from %s" % os.path.basename(path), [])
+        self.reload_shapes()
+        self.render()
+        self.status.configure(text="copied %d collision block(s) from %s - root node now uses collision block %d "
+                                   "(the old graph is still in the file, unreferenced)" % (
+                                       rep["copied"], os.path.basename(path), rep["new_collision"]))
 
     def _build_math(self):
         """Color and alpha arithmetic on whole shapes, plus a per-vertex brush that uses the same value."""
@@ -575,33 +687,39 @@ class App(object):
             return
         self._snapshot()
         entries = []
+        skipped = []
         bpv = 1
         for sh in picked:
             before = sh.colors() or [bytes((255, 255, 255, 255))] * sh.vert
-            if target == "alpha":
-                old = [c[3] for c in before]
-                new = [self.math_channel(a) for a in old]
-                sh.set_alphas(new)
-                entries.append((sh.name, old, new))
-            else:
-                bpv = 4
-                new_cols = []
-                for c in before:
-                    b, g, r, a = c
-                    nb = self.math_channel(b) if target in ("rgb", "rgba") else b
-                    ng = self.math_channel(g) if target in ("rgb", "rgba") else g
-                    nr = self.math_channel(r) if target in ("rgb", "rgba") else r
-                    na = self.math_channel(a) if target == "rgba" else a
-                    new_cols.append((nb, ng, nr, na))
-                sh.set_colors(new_cols)
-                entries.append((sh.name, b"".join(bytes(c) for c in before),
-                                b"".join(bytes(c) for c in new_cols)))
+            try:
+                if target == "alpha":
+                    old = [c[3] for c in before]
+                    new = [self.math_channel(a) for a in old]
+                    sh.set_alphas(new)
+                    entries.append((sh.name, old, new))
+                else:
+                    bpv = 4
+                    new_cols = []
+                    for c in before:
+                        b, g, r, a = c
+                        nb = self.math_channel(b) if target in ("rgb", "rgba") else b
+                        ng = self.math_channel(g) if target in ("rgb", "rgba") else g
+                        nr = self.math_channel(r) if target in ("rgb", "rgba") else r
+                        na = self.math_channel(a) if target == "rgba" else a
+                        new_cols.append((nb, ng, nr, na))
+                    sh.set_colors(new_cols)
+                    entries.append((sh.name, b"".join(bytes(c) for c in before),
+                                    b"".join(bytes(c) for c in new_cols)))
+            except nv.NifError as exc:
+                skipped.append("%s (%s)" % (sh.name, exc))
+                continue
             self.mesh_cache.pop(sh.index, None)
         self.record("math:%s:%s" % (target, self.math_op.get()), entries, bpv=bpv)
         self.reload_shapes()
         self.render()
-        self.status.configure(text="%s %s on %d shape(s)  (%s)" % (
-            self.math_op.get(), self.math_target.get(), len(picked), self.math_value.get()))
+        self.status.configure(text="%s %s on %d shape(s)  (%s)%s" % (
+            self.math_op.get(), self.math_target.get(), len(entries), self.math_value.get(),
+            ("; skipped " + ", ".join(skipped)) if skipped else ""))
 
     def _op_changed(self):
         label = self.op.get()
@@ -761,7 +879,11 @@ class App(object):
                                             else "not applicable"))
                 continue
             before = sh.alphas() or [255] * sh.vert
-            nv.paint_shape(self.nif, sh, alphas)
+            try:
+                nv.paint_shape(self.nif, sh, alphas)
+            except nv.NifError as exc:
+                skipped.append("%s (%s)" % (sh.name, exc))
+                continue
             done.append("%s %s %d verts" % (sh.name, code, len(alphas)))
             entries.append((sh.name, before, alphas))
         return done, skipped, entries
@@ -769,7 +891,12 @@ class App(object):
     def apply_now(self):
         code = self.current_op()
         if code in OP_IMMEDIATE:
-            self.do_merge(code == "merge_weld") if code.startswith("merge") else self.do_reuv()
+            if code.startswith("merge"):
+                self.do_merge(code == "merge_weld")
+            elif code == "reuv":
+                self.do_reuv()
+            elif code == "to_bstri":
+                self.do_convert_to_bstri()
             return
         picked = self.chosen()
         if not picked:
@@ -864,6 +991,29 @@ class App(object):
         self.status.configure(text="merged %d shape(s) -> %s: %d verts, %d tris, welded %d, texture from %s"
                                    % (len(rep["sources"]), rep["name"], rep["verts"], rep["tris"], rep["welded"],
                                       rep["texture_from"]))
+
+    def do_convert_to_bstri(self):
+        """Rewrite the selected legacy NiTriShape blocks as Skyrim SE BSTriShape (in place, same block index)."""
+        picked = [s for s in self.chosen() if s.type == "NiTriShape"]
+        if not picked:
+            self.status.configure(text="no NiTriShape selected - only a legacy NiTriShape can be converted")
+            return
+        self._snapshot()
+        done, skipped = [], []
+        for sh in picked:
+            try:
+                rep = nconv.to_bstri(self.nif, sh.index)
+                done.append("%s (%d v, %d t)" % (rep["name"], rep["verts"], rep["tris"]))
+            except nv.NifError as exc:
+                skipped.append("%s (%s)" % (sh.name, exc))
+        self.record("to BSTriShape", [])
+        self.reload_shapes()
+        self.render()
+        self.status.configure(text="converted %d NiTriShape to BSTriShape: %s%s%s" % (
+            len(done), ", ".join(done),
+            ("; refused: " + ", ".join(skipped)) if skipped else "",
+            "   (the old NiTriShapeData blocks are emptied, not removed - NifSkope/CAO can prune them)"
+            if done else ""))
 
     def ask_texture(self, choices):
         """Ask which texture set the copy should use. Split out so a test can answer without a human.
@@ -968,6 +1118,10 @@ class App(object):
         tkinter.Checkbutton(bar, text="shade by vertex alpha", variable=self.show_alpha, bg=BG, fg=FG,
                             selectcolor=PANEL, activebackground=BG, activeforeground=FG,
                             command=self.render).pack(side="left")
+        self.show_verts = tkinter.BooleanVar(value=False)
+        tkinter.Checkbutton(bar, text="show vertices", variable=self.show_verts, bg=BG, fg=FG,
+                            selectcolor=PANEL, activebackground=BG, activeforeground=FG,
+                            command=self.render).pack(side="left", padx=(8, 0))
         tkinter.Label(bar, text="drag to rotate", bg=BG, fg=MUTED).pack(side="left", padx=10)
         self.view_hint = tkinter.Label(bar, text="", bg=BG, fg=ACCENT)
         self.view_hint.pack(side="left", padx=10)
@@ -1176,6 +1330,14 @@ class App(object):
                 xy.append((x - cx) * scale + w / 2)
                 xy.append(-(y - cy) * scale + h / 2)
             c.create_polygon(*xy, fill="#%02x%02x%02x" % rgb, outline="", width=0)
+        # where the vertices are: dots while the brush is on (and whenever the box is ticked), because a click
+        # paints vertices and the triangles alone do not show where one ends and the next begins
+        if self.paint_on.get() or self.show_verts.get():
+            vstep = 1 if len(self._screen) <= 6000 else max(1, len(self._screen) // 6000)
+            rad = 1.6
+            for k in range(0, len(self._screen), vstep):
+                sx, sy, _si, _v = self._screen[k]
+                c.create_rectangle(sx - rad, sy - rad, sx + rad, sy + rad, fill="#ffffff", outline="", width=0)
         c.create_text(10, 10, anchor="nw", fill=MUTED,
                       text="%d shape(s), %d of %d triangle(s) drawn%s" % (
                           len(picked), len(polys), total_tris,
@@ -1278,7 +1440,7 @@ class App(object):
             self.log_path = os.path.splitext(self.path)[0] + ".editlog.json"
             self.title_label.configure(text=os.path.basename(self.path))
             self.path_label.configure(text=self.path)
-            self.root.title("0cto shape studio - %s" % os.path.basename(self.path))
+            self.root.title("0cto Nif Processor - %s" % os.path.basename(self.path))
         took = "  <- now editing this file" if take_over and not bad else ""
         self.status.configure(text="written %s%s%s (%d bytes, %d shape(s))%s%s" % (
             out_path,

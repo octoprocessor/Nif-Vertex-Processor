@@ -12,13 +12,13 @@ Windows. Python 3.10 or newer. **Standard library only** — nothing to install.
 ## What is in here
 
 - **Core reader/writer** — one implementation of the NIF layout, shared by every front end
-- **A studio window** — shapes, operations and a preview in one place
+- **A Nif Processor window** — shapes, operations, collision and a preview in one place
 - **Two focused GUIs** — the alpha mask, and the weld + UV tool
 - **Six command-line tools** — mask, invert, weld + UV, shape operations, block inspector, shape renamer
 - **A shell integration script** — right-click a `.nif` and open the tool
 - **A launcher menu** — `NifTools.cmd`, so nothing has to be typed
 
-The windows carry their own titles — **0cto shape studio**, **0cto vertex-alpha mask**, **0cto weld + UV**. One tool,
+The windows carry their own titles — **0cto Nif Processor**, **0cto vertex-alpha mask**, **0cto weld + UV**. One tool,
 three windows.
 
 ---
@@ -46,13 +46,14 @@ if you run `audit` by hand, pass `--tsv <path>`.
 
 ## The tools
 
-### `nif_studio.py` — the studio window
+### `nif_studio.py` — the Nif Processor window
 
-Three tabs, everything in memory, one Save.
+Four tabs, everything in memory, one Save.
 
-- **Shapes** — a compact table: name, op, vertices, triangles, ring, color, property, block, texture
+- **Shapes** — a compact table: name, type (BSTri or NiTri), op, vertices, triangles, ring, color, property, block, texture. Legacy `NiTriShape` rows are listed and **Convert NiTriShape -> BSTriShape** rewrites them in place (`nif_convert.py`)
 - **Operations** — merge + weld, merge without welding, reUV, invert alpha, blend edges, blend + buffer N, blend gradient N, all white, reset
-- **Preview** — shades triangles by vertex alpha, so a mask can be checked before it is saved
+- **Collision** — every Havok material in the mesh (that is the footstep sound): set them all, or the Landscape Fixer Dirt/Grass -> Snow rule, or copy a real collision graph from another `.nif` (`nif_collision.py`)
+- **Preview** — shades triangles by vertex alpha, so a mask can be checked before it is saved; while the brush is on the vertices are drawn as dots so you can see where a click lands
 
 ```
 nif_studio.py <mesh.nif>                     # Save writes the SAME file
@@ -211,7 +212,7 @@ Adds three verbs to the `.nif` right-click menu:
 
 - `Vertex alpha mask...`
 - `Weld + reproject UV...`
-- `Shape studio...`
+- `Nif Processor...`
 
 ---
 
@@ -296,7 +297,7 @@ and the border cannot become a seam. `--replace` overrides that.
 
 SemVer with a `0P` prefix, the same scheme I use on my other tools.
 
-- **`0P0.0.0`** is this build: nothing was published before it, so the first number is zero
+- **`0P0.1.0`** is this build. `0P0.0.0` was the first published build, so the first number stays zero
 - `MAJOR` — an existing plan file, or a NIF written by an earlier version, stops working
 - `MINOR` — a new operation, or a batch of fixes
 - `PATCH` — one small fix

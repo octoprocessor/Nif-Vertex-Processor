@@ -75,6 +75,8 @@ VF_VERTEX, VF_UV, VF_UV_2, VF_NORMAL, VF_TANGENT = 1 << 4, 1 << 5, 1 << 6, 1 << 
 VF_COLORS, VF_SKINNED, VF_LANDDATA, VF_EYEDATA, VF_FULLPREC = 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 14
 
 TRISHAPE_TYPES = ("BSTriShape", "BSSubIndexTriShape", "BSDynamicTriShape", "BSSegmentedTriShape")
+LEGACY_SHAPE_TYPES = ("NiTriShape",)
+ALL_SHAPE_TYPES = TRISHAPE_TYPES + LEGACY_SHAPE_TYPES
 SHADER_TYPES = ("BSLightingShaderProperty", "BSEffectShaderProperty")
 
 SZ_VERTEX, SZ_UV, SZ_NORMAL, SZ_TANGENT, SZ_COLOR, SZ_SKIN, SZ_EYE = 16, 4, 4, 4, 4, 12, 4
@@ -227,7 +229,7 @@ class Nif(object):
     def shapes(self):
         out = []
         for i in range(len(self.blocks)):
-            if self.type_of(i) in TRISHAPE_TYPES:
+            if self.type_of(i) in ALL_SHAPE_TYPES:
                 try:
                     out.append(Shape(self, i))
                 except NifError:
@@ -301,7 +303,17 @@ def layout_from_nibbles(d):
 # shape
 # ---------------------------------------------------------------------------------------------
 class Shape(object):
-    """One BSTriShape. Everything is absolute file offsets, so it survives a header rebuild."""
+    """One BSTriShape. Everything is absolute file offsets, so it survives a header rebuild.
+
+    `Shape(nif, index)` on a legacy `NiTriShape` returns a `LegacyShape` instead (same read API), so every caller
+    that walks `nif.shapes()` sees both kinds. The four write methods only exist on BSTriShape; a legacy shape that
+    has no colours refuses until it is converted (nif_convert.to_bstri).
+    """
+
+    def __new__(cls, nif, index):
+        if cls is Shape and nif.type_of(index) in LEGACY_SHAPE_TYPES:
+            return LegacyShape(nif, index)
+        return object.__new__(cls)
 
     def __init__(self, nif, index):
         self.nif = nif
@@ -472,6 +484,217 @@ class Shape(object):
         return ("%-24s %-22s verts=%-6d tris=%-6d stride=%-3d colors=%-5s color_off=%-4s vf=0x%04X"
                 % (self.name[:24], self.type, self.vert, self.tri, self.stride,
                    "yes" if self.has_colors else "no", self.color_off, self.d["vf"]))
+
+
+class LegacyShape(object):
+    """A legacy `NiTriShape` + its `NiTriShapeData`: the read API of `Shape`, over the older two-block layout.
+
+    Layouts read from nifly (`Geometry.cpp`: NiGeometry::Sync, NiGeometryData::Sync, NiTriBasedGeomData::Sync,
+    NiTriShapeData::Sync) and NifSkope's `nif.xml` (NiGeometry, MaterialData, NiGeometryData, NiTriShapeData),
+    then checked on Discover Landscapes' `RockPileM01.nif`, where the walk consumes both blocks to the exact byte
+    (NiTriShape 97/97, NiTriShapeData 30186/30186 and 119778/119778).
+
+    The differences from a BSTriShape that matter here: the geometry lives in a separate block (vertex arrays are
+    plain float triples, no VertexDesc), and vertex colours are `Color4` floats (16 bytes per vertex) rather than
+    four bytes -- so one colour component is `int(round(v * 255))` of a 0.0-1.0 float.
+
+    Colours and alphas can be edited in place when the shape already HAS colours (many Discover shapes paint their
+    alpha there). A shape with no colours cannot gain them here: that is what the NiTriShape -> BSTriShape
+    conversion is for (`nif_convert.to_bstri`).
+    """
+
+    def __init__(self, nif, index):
+        self.nif = nif
+        self.index = index
+        self.type = nif.type_of(index)
+        blk = nif.blocks[index]
+        self.stride = 0
+        self.color_off = None
+        self.desc = 0
+        self.d = {"vf": 0, "desc": 0}
+        self.has_colors = False
+        self.vert = 0
+        self.tri = 0
+        self.reason = ""
+        self.geom = {}
+        p = 0
+        name_idx, = struct.unpack_from("<I", blk, p); p += 4
+        if name_idx >= len(nif.strings):
+            raise NifError("block %d: name index %d outside the string table" % (index, name_idx))
+        self.name = nif.strings[name_idx]
+        self.n_extra, = struct.unpack_from("<I", blk, p); p += 4
+        p += 4 * self.n_extra
+        self.controller_off = p; p += 4
+        self.flags_off = p
+        self.flags, = struct.unpack_from("<I", blk, p); p += 4
+        self.transform_off = p; p += 52
+        self.collision_off = p
+        self.collision_ref, = struct.unpack_from("<i", blk, p); p += 4
+        self.data_ref_off = p
+        self.data_ref, = struct.unpack_from("<i", blk, p); p += 4
+        self.skin_ref_off = p
+        self.skin_ref, = struct.unpack_from("<i", blk, p); p += 4
+        n_mat, = struct.unpack_from("<I", blk, p); p += 4
+        p += 4 * n_mat                                  # material names (string refs)
+        p += 4 * n_mat                                  # material extra data (one int each)
+        p += 4                                          # active material
+        p += 1                                          # material needs update (bool)
+        self.shader_ref_off = p
+        self.shader_ref, = struct.unpack_from("<i", blk, p); p += 4
+        self.alpha_ref_off = p
+        self.alpha_ref, = struct.unpack_from("<i", blk, p); p += 4
+        if p != len(blk):
+            self.reason = ("NiTriShape block is %d bytes, this layout reads %d - not the SSE NiGeometry this reads"
+                           % (len(blk), p))
+            return
+        if not (0 <= self.data_ref < len(nif.blocks)) or nif.type_of(self.data_ref) != "NiTriShapeData":
+            self.reason = "data ref %d is not a NiTriShapeData" % self.data_ref
+            return
+        self.geom = self._parse_data(nif.blocks[self.data_ref])
+        self.vert = self.geom["nv"]
+        self.tri = self.geom["nt"]
+        self.has_colors = bool(self.geom["hasC"])
+        if self.geom.get("error"):
+            self.reason = self.geom["error"]
+
+    def _parse_data(self, dblk):
+        g = {}
+        o = 0
+        g["group"], = struct.unpack_from("<I", dblk, o); o += 4
+        g["nv"], = struct.unpack_from("<H", dblk, o); o += 2
+        o += 2                                          # keep flags, compress flags
+        g["hasV"], = struct.unpack_from("<B", dblk, o); o += 1
+        g["verts_off"] = o
+        if g["hasV"]:
+            o += 12 * g["nv"]
+        g["dataFlags"], = struct.unpack_from("<H", dblk, o); o += 2
+        o += 4                                          # material CRC
+        g["hasN"], = struct.unpack_from("<B", dblk, o); o += 1
+        g["norms_off"] = o
+        g["nbt"] = g["dataFlags"] & 0xF000
+        if g["hasN"]:
+            o += 12 * g["nv"]
+            if g["nbt"]:
+                o += 24 * g["nv"]                       # tangents, then bitangents
+        g["bounds_off"] = o; o += 16
+        g["hasC"], = struct.unpack_from("<B", dblk, o); o += 1
+        g["colors_off"] = o
+        if g["hasC"]:
+            o += 16 * g["nv"]
+        g["uv_sets"] = g["dataFlags"] & 1
+        g["uv_off"] = o
+        if g["uv_sets"]:
+            o += 8 * g["nv"]
+        g["consistency"], = struct.unpack_from("<H", dblk, o); o += 2
+        g["additional_ref"], = struct.unpack_from("<i", dblk, o); o += 4
+        g["nt"], = struct.unpack_from("<H", dblk, o); o += 2
+        g["ntp"], = struct.unpack_from("<I", dblk, o); o += 4
+        g["hasT"], = struct.unpack_from("<B", dblk, o); o += 1
+        g["tris_off"] = o
+        if g["hasT"]:
+            o += 6 * g["nt"]
+        g["end"] = o
+        if o > len(dblk):
+            g["error"] = "NiTriShapeData needs %d bytes, block is %d" % (o, len(dblk))
+        return g
+
+    @property
+    def ok(self):
+        return not self.reason
+
+    def triangles(self):
+        g = self.geom
+        if not g.get("hasT"):
+            return []
+        d = self.nif.blocks[self.data_ref]
+        return [struct.unpack_from("<3H", d, g["tris_off"] + 6 * i) for i in range(g["nt"])]
+
+    def positions(self):
+        g = self.geom
+        if not g.get("hasV"):
+            return []
+        d = self.nif.blocks[self.data_ref]
+        off = g["verts_off"]
+        return [struct.unpack_from("<3f", d, off + 12 * i) for i in range(g["nv"])]
+
+    def normals(self):
+        g = self.geom
+        if not g.get("hasN"):
+            return []
+        d = self.nif.blocks[self.data_ref]
+        off = g["norms_off"]
+        return [struct.unpack_from("<3f", d, off + 12 * i) for i in range(g["nv"])]
+
+    def tangents(self):
+        """(tangents, bitangents) or ([], []) when the shape has none."""
+        g = self.geom
+        if not (g.get("hasN") and g.get("nbt")):
+            return [], []
+        d = self.nif.blocks[self.data_ref]
+        t_off = g["norms_off"] + 12 * g["nv"]
+        b_off = t_off + 12 * g["nv"]
+        return ([struct.unpack_from("<3f", d, t_off + 12 * i) for i in range(g["nv"])],
+                [struct.unpack_from("<3f", d, b_off + 12 * i) for i in range(g["nv"])])
+
+    def uvs(self):
+        g = self.geom
+        if not g.get("uv_sets"):
+            return []
+        d = self.nif.blocks[self.data_ref]
+        off = g["uv_off"]
+        return [struct.unpack_from("<2f", d, off + 8 * i) for i in range(g["nv"])]
+
+    @staticmethod
+    def _as_byte(v):
+        return int(round(255.0 * (0.0 if v < 0.0 else (1.0 if v > 1.0 else v))))
+
+    def colors(self):
+        g = self.geom
+        if not g.get("hasC"):
+            return None
+        d = self.nif.blocks[self.data_ref]
+        off = g["colors_off"]
+        out = []
+        for i in range(g["nv"]):
+            c = struct.unpack_from("<4f", d, off + 16 * i)
+            out.append(bytes(self._as_byte(x) for x in c))
+        return out
+
+    def alphas(self):
+        cols = self.colors()
+        return None if cols is None else [c[3] for c in cols]
+
+    def add_colors(self, bgra=(255, 255, 255, 255)):
+        if self.geom.get("hasC"):
+            return False
+        raise NifError("%s is a NiTriShape with no vertex colours - convert it to BSTriShape first" % self.name)
+
+    def set_colors(self, colors):
+        if len(colors) != self.vert:
+            raise NifError("%s: %d colours for %d vertices" % (self.name, len(colors), self.vert))
+        if not self.geom.get("hasC"):
+            raise NifError("%s is a NiTriShape with no vertex colours - convert it to BSTriShape first" % self.name)
+        d = self.nif.blocks[self.data_ref]
+        off = self.geom["colors_off"]
+        for i, c in enumerate(colors):
+            vals = [max(0, min(255, int(x))) / 255.0 for x in tuple(c)[:4]]
+            struct.pack_into("<4f", d, off + 16 * i, *vals)
+
+    def set_alphas(self, alphas):
+        if len(alphas) != self.vert:
+            raise NifError("%s: %d alphas for %d vertices" % (self.name, len(alphas), self.vert))
+        if not self.geom.get("hasC"):
+            raise NifError("%s is a NiTriShape with no vertex colours - convert it to BSTriShape first" % self.name)
+        d = self.nif.blocks[self.data_ref]
+        off = self.geom["colors_off"] + 12
+        for i, a in enumerate(alphas):
+            v = 0 if a < 0 else (255 if a > 255 else int(a))
+            struct.pack_into("<f", d, off + 16 * i, v / 255.0)
+
+    def describe(self):
+        return ("%-24s %-22s verts=%-6d tris=%-6d colors=%-5s (NiTriShapeData block %s)"
+                % (self.name[:24], self.type, self.vert, self.tri,
+                   "yes" if self.has_colors else "no", self.data_ref))
 
 
 # ---------------------------------------------------------------------------------------------
